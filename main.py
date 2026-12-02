@@ -200,10 +200,12 @@ def on_batch(state, batch):
         tr.added = False
         tr.took = False
 
-    # Activity valve: if the run is far behind a minimum trading pace and we
-    # are flat, take one small position in the strongest-momentum symbol.
-    # Pace target: a fill at least every ~72 bars on average.
-    if not orders and not state.positions and seq >= SLOW and seq % 60 == 0:
+    # Activity valve: late in the run, if trading is far behind a minimum
+    # pace and we are flat, take one small position in the strongest-momentum
+    # symbol. Pace target: a fill at least every ~72 bars on average. It never
+    # fires in the first half of a day: early on, quiet is information, not a
+    # problem, and a forced early trade only pays friction.
+    if not orders and not state.positions and seq >= 720 and seq % 60 == 0:
         if fills_seen * 72 < seq:
             best, best_mom = None, 0.0
             for sym, tr in tracks.items():
