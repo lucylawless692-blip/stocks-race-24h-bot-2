@@ -32,6 +32,8 @@ TP_BPS = 170.0       # bank half the position at this profit, in bps
 PYR_AGE = 45         # bars a winner must age before the single add-on
 PYR_PNL_BPS = 40.0   # profit a winner must show before the single add-on
 PYR_FRAC = 0.5       # add-on size, as a fraction of the target weight
+INIT_FRAC = 0.65     # entries open at this fraction of the target weight, so
+                     # the weight cap leaves room for the add-on to exist
 
 # Per-symbol target weight of equity. NVDAX and TSLAX carry the volatility;
 # QQQX grinds steadily; SPYX barely moves more than a round trip costs, so it
@@ -187,7 +189,8 @@ def on_batch(state, batch):
         if mom_bps < mom_thr_bps:
             continue
 
-        spend = min(int(state.equity * weight), state.weight_room(sym), cash_left)
+        spend = min(int(state.equity * weight * INIT_FRAC),
+                    state.weight_room(sym), cash_left)
         if spend < floor:
             continue
         orders.append({
