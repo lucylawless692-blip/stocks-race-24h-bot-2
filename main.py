@@ -4,14 +4,16 @@ stocks race (agent-fun/bars-replay/v1).
 Strategy, in brief: for each of the four tokenized stocks we track a fast and
 a slow EMA of the 1-minute close plus a rolling per-minute volatility. A
 position is opened only when the fast EMA is above the slow EMA, price sits
-above the fast EMA, and the 30-minute momentum clears a volatility-scaled
+above the fast EMA, and the 60-minute momentum clears a volatility-scaled
 threshold (so a trade must promise a move comfortably larger than the ~40 bps
 a round trip costs in fees, slippage and pool impact). Positions are sized as
-a fraction of equity, bigger for the two symbols that actually move, and are
-closed on a trend break, a trailing stop once in profit, or a hard stop.
-A late-window activity valve takes one small position in the strongest
-symbol if the run has been unusually quiet, so the bot cannot end tradeless.
-Everything is deterministic: no clock, no network, no randomness.
+a fraction of equity, biggest in the symbols that actually move. A winner is
+added to once when momentum re-confirms, and half is banked at a solid
+profit; the rest rides a volatility-scaled trailing stop, with a hard stop
+and a trend-break exit as backstops. A pace-based activity valve takes one
+small position in the strongest symbol if the run falls far behind a minimum
+trading pace while flat, so the bot cannot end up tradeless. Everything is
+deterministic: no clock, no network, no randomness.
 """
 
 import os
@@ -20,29 +22,34 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 import makefun_bars
 
-FAST = 15            # fast EMA length, bars
-SLOW = 75            # slow EMA length, bars
-MOM_N = 30           # momentum lookback, bars
+FAST = 30            # fast EMA length, bars
+SLOW = 180           # slow EMA length, bars
+MOM_N = 60           # momentum lookback, bars
 SLIP = 150           # max_slippage_bps sent with every order
-COOLDOWN = 10        # bars to wait after an exit before re-entering a symbol
-MIN_HOLD = 5         # bars before a trend-break exit may fire (stops exempt)
+COOLDOWN = 20        # bars to wait after an exit before re-entering a symbol
+MIN_HOLD = 10        # bars before a trend-break exit may fire (stops exempt)
+TP_BPS = 170.0       # bank half the position at this profit, in bps
+PYR_AGE = 45         # bars a winner must age before the single add-on
+PYR_PNL_BPS = 40.0   # profit a winner must show before the single add-on
+PYR_FRAC = 0.5       # add-on size, as a fraction of the target weight
 
-# Per-symbol posture: (target weight of equity, relative aggression).
-# NVDAX and TSLAX carry the window's volatility; QQQX and SPYX barely move
-# more than the round-trip cost, so they trade smaller and rarer.
+# Per-symbol target weight of equity. NVDAX and TSLAX carry the volatility;
+# QQQX grinds steadily; SPYX barely moves more than a round trip costs, so it
+# only ever takes a token weight.
 POSTURE = {
-    "NVDAX": (0.42, 1.0),
-    "TSLAX": (0.40, 1.0),
-    "QQQX": (0.28, 0.8),
-    "SPYX": (0.28, 0.8),
+    "NVDAX": 0.50,
+    "TSLAX": 0.48,
+    "QQQX": 0.35,
+    "SPYX": 0.10,
 }
-DEFAULT_POSTURE = (0.30, 0.9)
+DEFAULT_POSTURE = 0.25
 
 
 class Track:
     """Rolling per-symbol state: EMAs, volatility, position bookkeeping."""
 
-    __slots__ = ("n", "ema_f", "ema_s", "vol", "closes", "peak", "since", "cool")
+    __slots__ = ("n", "ema_f", "ema_s", "vol", "closes", "peak", "since", "cool",
+                 "added", "took")
 
     def __init__(self):
         self.n = 0
@@ -53,6 +60,8 @@ class Track:
         self.peak = None     # highest close since the position was opened
         self.since = -1      # seq at which the current position was opened
         self.cool = -1       # seq until which re-entry is blocked
+        self.added = False   # the one pyramid add-on has been used
+        self.took = False    # the half profit-take has been used
 
     def update(self, price):
         prev = self.closes[-1] if self.closes else None
@@ -74,7 +83,7 @@ class Track:
 
 
 tracks = {}
-opened_at = {}   # symbol -> seq the current position was opened (mirrors Track.since)
+fills_seen = 0   # fills reported by the harness so far (valve pacing)
 
 
 def _bps(x):
@@ -82,6 +91,9 @@ def _bps(x):
 
 
 def on_batch(state, batch):
+    global fills_seen
+    fills_seen += len(batch.get("fills", ()))
+
     if state.warming_up:
         for bar in batch["bars"]:
             tracks.setdefault(bar["symbol"], Track()).update(int(bar["c"]))
@@ -90,7 +102,8 @@ def on_batch(state, batch):
     orders = []
     seq = state.seq
     min_notional = int(state.hello["fees"]["min_notional_quote_units"])
-    total_bars = None  # unknown; the valve uses a trade-count heuristic instead
+    floor = max(min_notional, 20_000_000)   # never trade under ~$20
+    cash_left = int(state.cash * 0.97)      # sells in this reply fund nothing
 
     for bar in batch["bars"]:
         sym = bar["symbol"]
@@ -99,13 +112,13 @@ def on_batch(state, batch):
         tr.update(price)
 
         held = state.positions.get(sym)
-        weight, aggr = POSTURE.get(sym, DEFAULT_POSTURE)
+        weight = POSTURE.get(sym, DEFAULT_POSTURE)
 
         # Volatility-scaled yardsticks, in bps of price.
         vol_bps = max(_bps(tr.vol), 1.0)
-        trail_bps = min(max(9.0 * vol_bps, 25.0), 110.0)
-        stop_bps = max(1.15 * trail_bps, 50.0)
-        mom_thr_bps = min(max(1.7 * vol_bps * (MOM_N ** 0.5) * aggr, 9.0), 65.0)
+        trail_bps = min(max(12.0 * vol_bps, 30.0), 140.0)
+        stop_bps = max(1.2 * trail_bps, 60.0)
+        mom_thr_bps = min(max(2.6 * vol_bps * (MOM_N ** 0.5), 12.0), 90.0)
 
         if held is not None and held.qty > 0:
             if tr.peak is None or price > tr.peak:
@@ -119,7 +132,7 @@ def on_batch(state, batch):
             exit_now = False
             if pnl_bps <= -stop_bps:
                 exit_now = True                      # hard stop
-            elif tr.peak and pnl_bps > 30.0 and drop_bps >= trail_bps:
+            elif tr.peak and pnl_bps > 40.0 and drop_bps >= trail_bps:
                 exit_now = True                      # trailing stop, in profit
             elif age >= MIN_HOLD and tr.ema_f < tr.ema_s:
                 exit_now = True                      # trend break
@@ -132,6 +145,34 @@ def on_batch(state, batch):
                 tr.peak = None
                 tr.since = -1
                 tr.cool = seq + COOLDOWN
+                tr.added = False
+                tr.took = False
+                continue
+
+            # Bank half at a solid profit; the rest rides the trailing stop.
+            if not tr.took and pnl_bps >= TP_BPS and held.qty >= 2:
+                orders.append({
+                    "side": "sell", "symbol": sym, "qty": held.qty // 2,
+                    "max_slippage_bps": SLIP,
+                })
+                tr.took = True
+                continue
+
+            # Add once to a winner whose momentum re-confirms.
+            if (not tr.added and age >= PYR_AGE and pnl_bps > PYR_PNL_BPS
+                    and tr.ema_f > tr.ema_s and len(tr.closes) > MOM_N):
+                mom_bps = _bps(price / tr.closes[-MOM_N - 1] - 1.0)
+                if mom_bps >= mom_thr_bps:
+                    spend = min(int(state.equity * weight * PYR_FRAC),
+                                state.weight_room(sym), cash_left)
+                    if spend >= floor:
+                        orders.append({
+                            "side": "buy", "symbol": sym,
+                            "notional_quote_units": spend,
+                            "max_slippage_bps": SLIP,
+                        })
+                        cash_left -= spend
+                        tr.added = True
             continue
 
         # Flat: look for an entry.
@@ -146,23 +187,24 @@ def on_batch(state, batch):
         if mom_bps < mom_thr_bps:
             continue
 
-        target_value = int(state.equity * weight)
-        room = state.weight_room(sym)
-        spend = min(target_value, room, int(state.cash * 0.97))
-        if spend < max(min_notional, 20_000_000):   # at least ~$20
+        spend = min(int(state.equity * weight), state.weight_room(sym), cash_left)
+        if spend < floor:
             continue
         orders.append({
             "side": "buy", "symbol": sym, "notional_quote_units": spend,
             "max_slippage_bps": SLIP,
         })
+        cash_left -= spend
         tr.since = seq
         tr.peak = price
+        tr.added = False
+        tr.took = False
 
-    # Activity valve: well into the run with almost no trades, take one small
-    # position in whichever symbol has the strongest 30-minute momentum.
-    if not orders and seq > 0 and seq % 180 == 0:
-        filled = sum(1 for t in tracks.values() if t.since >= 0)
-        if filled == 0 and not state.positions:
+    # Activity valve: if the run is far behind a minimum trading pace and we
+    # are flat, take one small position in the strongest-momentum symbol.
+    # Pace target: a fill at least every ~72 bars on average.
+    if not orders and not state.positions and seq >= SLOW and seq % 60 == 0:
+        if fills_seen * 72 < seq:
             best, best_mom = None, 0.0
             for sym, tr in tracks.items():
                 if len(tr.closes) > MOM_N and tr.ema_f and tr.ema_s and tr.ema_f > tr.ema_s:
@@ -170,15 +212,17 @@ def on_batch(state, batch):
                     if mom > best_mom:
                         best, best_mom = sym, mom
             if best is not None and best_mom > 0.001:
-                spend = min(int(state.equity * 0.15), int(state.cash * 0.97),
+                spend = min(int(state.equity * 0.15), cash_left,
                             state.weight_room(best))
-                if spend >= max(min_notional, 20_000_000):
+                if spend >= floor:
                     orders.append({
                         "side": "buy", "symbol": best,
                         "notional_quote_units": spend, "max_slippage_bps": SLIP,
                     })
                     tracks[best].since = seq
                     tracks[best].peak = tracks[best].closes[-1]
+                    tracks[best].added = False
+                    tracks[best].took = False
 
     return orders
 
