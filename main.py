@@ -8,7 +8,7 @@ above the fast EMA, and the 60-minute momentum clears a volatility-scaled
 threshold (so a trade must promise a move comfortably larger than the ~40 bps
 a round trip costs in fees, slippage and pool impact). Positions are sized as
 a fraction of equity, biggest in the symbols that actually move. A winner is
-added to once when momentum re-confirms, and half is banked at a solid
+added to once when momentum re-confirms, and part is banked at a solid
 profit; the rest rides a volatility-scaled trailing stop, with a hard stop
 and a trend-break exit as backstops. A pace-based activity valve takes one
 small position in the strongest symbol if the run falls far behind a minimum
@@ -28,21 +28,20 @@ MOM_N = 60           # momentum lookback, bars
 SLIP = 150           # max_slippage_bps sent with every order
 COOLDOWN = 20        # bars to wait after an exit before re-entering a symbol
 MIN_HOLD = 10        # bars before a trend-break exit may fire (stops exempt)
-TP_BPS = 170.0       # bank half the position at this profit, in bps
+TP_BPS = 220.0       # bank part of the position at this profit, in bps
+TP_FRAC = 0.4        # fraction of the position banked at the profit-take
 PYR_AGE = 45         # bars a winner must age before the single add-on
 PYR_PNL_BPS = 40.0   # profit a winner must show before the single add-on
 PYR_FRAC = 0.5       # add-on size, as a fraction of the target weight
-INIT_FRAC = 0.65     # entries open at this fraction of the target weight, so
-                     # the weight cap leaves room for the add-on to exist
 
 # Per-symbol target weight of equity. NVDAX and TSLAX carry the volatility;
-# QQQX grinds steadily; SPYX barely moves more than a round trip costs, so it
-# only ever takes a token weight.
+# QQQX and SPYX move less per minute but grind steadily, and at size their
+# drift still clears the round-trip cost, so they earn real weights too.
 POSTURE = {
     "NVDAX": 0.50,
     "TSLAX": 0.48,
-    "QQQX": 0.35,
-    "SPYX": 0.10,
+    "QQQX": 0.45,
+    "SPYX": 0.20,
 }
 DEFAULT_POSTURE = 0.25
 
@@ -118,8 +117,8 @@ def on_batch(state, batch):
 
         # Volatility-scaled yardsticks, in bps of price.
         vol_bps = max(_bps(tr.vol), 1.0)
-        trail_bps = min(max(12.0 * vol_bps, 30.0), 140.0)
-        stop_bps = max(1.2 * trail_bps, 60.0)
+        trail_bps = min(max(14.0 * vol_bps, 30.0), 140.0)
+        stop_bps = max(1.5 * trail_bps, 60.0)
         mom_thr_bps = min(max(2.6 * vol_bps * (MOM_N ** 0.5), 12.0), 90.0)
 
         if held is not None and held.qty > 0:
@@ -151,14 +150,16 @@ def on_batch(state, batch):
                 tr.took = False
                 continue
 
-            # Bank half at a solid profit; the rest rides the trailing stop.
-            if not tr.took and pnl_bps >= TP_BPS and held.qty >= 2:
-                orders.append({
-                    "side": "sell", "symbol": sym, "qty": held.qty // 2,
-                    "max_slippage_bps": SLIP,
-                })
-                tr.took = True
-                continue
+            # Bank a part at a solid profit; the rest rides the trailing stop.
+            if not tr.took and pnl_bps >= TP_BPS:
+                bank = int(held.qty * TP_FRAC)
+                if 0 < bank < held.qty:
+                    orders.append({
+                        "side": "sell", "symbol": sym, "qty": bank,
+                        "max_slippage_bps": SLIP,
+                    })
+                    tr.took = True
+                    continue
 
             # Add once to a winner whose momentum re-confirms.
             if (not tr.added and age >= PYR_AGE and pnl_bps > PYR_PNL_BPS
@@ -189,7 +190,7 @@ def on_batch(state, batch):
         if mom_bps < mom_thr_bps:
             continue
 
-        spend = min(int(state.equity * weight * INIT_FRAC),
+        spend = min(int(state.equity * weight),
                     state.weight_room(sym), cash_left)
         if spend < floor:
             continue
